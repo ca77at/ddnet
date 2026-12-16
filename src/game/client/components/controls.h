@@ -12,6 +12,8 @@
 
 #include <game/client/component.h>
 
+#include <vector>
+
 class CControls : public CComponent
 {
 public:
@@ -56,12 +58,25 @@ public:
 	void ResetInput(int Dummy);
 
 private:
+	std::vector<CNetObj_PlayerInput> m_vMacroFrames;
+	bool m_MacroRecording;
+	bool m_MacroPlaying;
+	bool m_MacroLoop;
+	size_t m_MacroPlaybackIndex;
+
 	static void ConKeyInputState(IConsole::IResult *pResult, void *pUserData);
 	static void ConKeyInputCounter(IConsole::IResult *pResult, void *pUserData);
 	static void ConKeyInputSet(IConsole::IResult *pResult, void *pUserData);
 	static void ConKeyInputNextPrevWeapon(IConsole::IResult *pResult, void *pUserData);
 	static void ConTpToCursor(IConsole::IResult *pResult, void *pUserData);
 	static void ConTpDummyToCursor(IConsole::IResult *pResult, void *pUserData);
+	static void ConMacroRecord(IConsole::IResult *pResult, void *pUserData);
+	static void ConMacroStop(IConsole::IResult *pResult, void *pUserData);
+	static void ConMacroPlay(IConsole::IResult *pResult, void *pUserData);
+	static void ConMacroClear(IConsole::IResult *pResult, void *pUserData);
+	static void ConMacroLoop(IConsole::IResult *pResult, void *pUserData);
+	static void ConMacroSave(IConsole::IResult *pResult, void *pUserData);
+	static void ConMacroLoad(IConsole::IResult *pResult, void *pUserData);
 	vec2 CursorWorldPos() const;
 	void SendPracticeTeleportToCursor(int Conn);
 };
