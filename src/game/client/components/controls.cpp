@@ -4,11 +4,14 @@
 
 #include <base/dbg.h>
 #include <base/mem.h>
+#include <base/io.h>
+#include <base/str.h>
 #include <base/time.h>
 #include <base/vmath.h>
 
 #include <engine/client.h>
 #include <engine/shared/config.h>
+#include <engine/storage.h>
 
 #include <generated/protocol.h>
 
@@ -21,6 +24,14 @@
 #include <game/localization.h>
 
 #include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+
+namespace
+{
+constexpr char MACRO_MAGIC[8] = {'D', 'D', 'M', 'A', 'C', '0', '1', '\0'};
+constexpr size_t MAX_MACRO_FRAMES = 60000;
+}
 
 CControls::CControls()
 {
@@ -30,12 +41,19 @@ CControls::CControls()
 	std::fill(std::begin(m_aMousePosOnAction), std::end(m_aMousePosOnAction), vec2(0.0f, 0.0f));
 	std::fill(std::begin(m_aTargetPos), std::end(m_aTargetPos), vec2(0.0f, 0.0f));
 	std::fill(std::begin(m_aMouseInputType), std::end(m_aMouseInputType), EMouseInputType::ABSOLUTE);
+	m_MacroRecording = false;
+	m_MacroPlaying = false;
+	m_MacroLoop = false;
+	m_MacroPlaybackIndex = 0;
 }
 
 void CControls::OnReset()
 {
 	ResetInput(0);
 	ResetInput(1);
+	m_MacroRecording = false;
+	m_MacroPlaying = false;
+	m_MacroPlaybackIndex = 0;
 
 	std::fill(std::begin(m_aAmmoCount), std::end(m_aAmmoCount), 0);
 
@@ -183,6 +201,136 @@ void CControls::OnConsoleInit()
 
 	Console()->Register("tp_to_cursor", "", CFGFLAG_CLIENT, ConTpToCursor, this, "Practice: teleport yourself to your cursor");
 	Console()->Register("tp_dummy_to_cursor", "", CFGFLAG_CLIENT, ConTpDummyToCursor, this, "Practice: teleport the other tee to your cursor");
+	Console()->Register("macro_record", "", CFGFLAG_CLIENT, ConMacroRecord, this, "Start recording a TAS macro");
+	Console()->Register("macro_stop", "", CFGFLAG_CLIENT, ConMacroStop, this, "Stop recording or playing a TAS macro");
+	Console()->Register("macro_play", "", CFGFLAG_CLIENT, ConMacroPlay, this, "Play the recorded TAS macro");
+	Console()->Register("macro_clear", "", CFGFLAG_CLIENT, ConMacroClear, this, "Clear the TAS macro");
+	Console()->Register("macro_loop", "i[0|1]", CFGFLAG_CLIENT, ConMacroLoop, this, "Loop TAS macro playback");
+	Console()->Register("macro_save", "r[filename]", CFGFLAG_CLIENT, ConMacroSave, this, "Save the TAS macro to macros/filename.macro");
+	Console()->Register("macro_load", "r[filename]", CFGFLAG_CLIENT, ConMacroLoad, this, "Load a TAS macro from macros/filename.macro");
+}
+
+void CControls::ConMacroRecord(IConsole::IResult *pResult, void *pUserData)
+{
+	CControls *pSelf = (CControls *)pUserData;
+	pSelf->m_MacroPlaying = false;
+	pSelf->m_MacroPlaybackIndex = 0;
+	pSelf->m_vMacroFrames.clear();
+	pSelf->m_MacroRecording = true;
+	pSelf->GameClient()->Echo(Localize("TAS macro recording started"));
+}
+
+void CControls::ConMacroStop(IConsole::IResult *pResult, void *pUserData)
+{
+	CControls *pSelf = (CControls *)pUserData;
+	pSelf->m_MacroRecording = false;
+	pSelf->m_MacroPlaying = false;
+	pSelf->m_MacroPlaybackIndex = 0;
+	pSelf->GameClient()->Echo(Localize("TAS macro stopped"));
+}
+
+void CControls::ConMacroPlay(IConsole::IResult *pResult, void *pUserData)
+{
+	CControls *pSelf = (CControls *)pUserData;
+	if(pSelf->m_vMacroFrames.empty())
+	{
+		pSelf->GameClient()->Echo(Localize("TAS macro is empty"));
+		return;
+	}
+	pSelf->m_MacroRecording = false;
+	pSelf->m_MacroPlaybackIndex = 0;
+	pSelf->m_MacroPlaying = true;
+	pSelf->GameClient()->Echo(Localize("TAS macro playback started"));
+}
+
+void CControls::ConMacroClear(IConsole::IResult *pResult, void *pUserData)
+{
+	CControls *pSelf = (CControls *)pUserData;
+	pSelf->m_MacroRecording = false;
+	pSelf->m_MacroPlaying = false;
+	pSelf->m_MacroPlaybackIndex = 0;
+	pSelf->m_vMacroFrames.clear();
+	pSelf->GameClient()->Echo(Localize("TAS macro cleared"));
+}
+
+void CControls::ConMacroLoop(IConsole::IResult *pResult, void *pUserData)
+{
+	CControls *pSelf = (CControls *)pUserData;
+	pSelf->m_MacroLoop = pResult->GetInteger(0) != 0;
+	pSelf->GameClient()->Echo(pSelf->m_MacroLoop ? Localize("TAS macro loop enabled") : Localize("TAS macro loop disabled"));
+}
+
+static void GetMacroPath(IStorage *pStorage, const char *pFilename, char *pPath, size_t PathSize)
+{
+	char aFilename[128];
+	str_copy(aFilename, pFilename, sizeof(aFilename));
+	str_sanitize_filename(aFilename);
+	if(!str_endswith(aFilename, ".macro"))
+		str_append(aFilename, ".macro", sizeof(aFilename));
+	pStorage->CreateFolder("macros", IStorage::TYPE_SAVE);
+	str_format(pPath, PathSize, "macros/%s", aFilename);
+}
+
+void CControls::ConMacroSave(IConsole::IResult *pResult, void *pUserData)
+{
+	CControls *pSelf = (CControls *)pUserData;
+	char aPath[256];
+	GetMacroPath(pSelf->Storage(), pResult->GetString(0), aPath, sizeof(aPath));
+	IOHANDLE File = pSelf->Storage()->OpenFile(aPath, IOFLAG_WRITE, IStorage::TYPE_SAVE);
+	if(!File)
+	{
+		pSelf->GameClient()->Echo(Localize("Could not save TAS macro"));
+		return;
+	}
+
+	io_write(File, MACRO_MAGIC, sizeof(MACRO_MAGIC));
+	const uint32_t Count = (uint32_t)pSelf->m_vMacroFrames.size();
+	io_write(File, &Count, sizeof(Count));
+	if(Count > 0)
+		io_write(File, pSelf->m_vMacroFrames.data(), (unsigned)(Count * sizeof(pSelf->m_vMacroFrames[0])));
+	io_close(File);
+	pSelf->GameClient()->Echo(Localize("TAS macro saved"));
+}
+
+void CControls::ConMacroLoad(IConsole::IResult *pResult, void *pUserData)
+{
+	CControls *pSelf = (CControls *)pUserData;
+	char aPath[256];
+	GetMacroPath(pSelf->Storage(), pResult->GetString(0), aPath, sizeof(aPath));
+	void *pData = nullptr;
+	unsigned DataSize = 0;
+	if(!pSelf->Storage()->ReadFile(aPath, IStorage::TYPE_SAVE, &pData, &DataSize))
+	{
+		pSelf->GameClient()->Echo(Localize("TAS macro file not found"));
+		return;
+	}
+
+	const unsigned HeaderSize = sizeof(MACRO_MAGIC) + sizeof(uint32_t);
+	if(DataSize < HeaderSize || mem_comp(pData, MACRO_MAGIC, sizeof(MACRO_MAGIC)) != 0)
+	{
+		free(pData);
+		pSelf->GameClient()->Echo(Localize("Invalid TAS macro file"));
+		return;
+	}
+
+	uint32_t Count;
+	mem_copy(&Count, (const char *)pData + sizeof(MACRO_MAGIC), sizeof(Count));
+	const uint64_t ExpectedSize = (uint64_t)HeaderSize + (uint64_t)Count * sizeof(CNetObj_PlayerInput);
+	if(Count > MAX_MACRO_FRAMES || ExpectedSize != DataSize)
+	{
+		free(pData);
+		pSelf->GameClient()->Echo(Localize("Invalid TAS macro file"));
+		return;
+	}
+
+	pSelf->m_MacroRecording = false;
+	pSelf->m_MacroPlaying = false;
+	pSelf->m_MacroPlaybackIndex = 0;
+	pSelf->m_vMacroFrames.resize(Count);
+	if(Count > 0)
+		mem_copy(pSelf->m_vMacroFrames.data(), (const char *)pData + HeaderSize, Count * sizeof(CNetObj_PlayerInput));
+	free(pData);
+	pSelf->GameClient()->Echo(Localize("TAS macro loaded"));
 }
 
 void CControls::ConTpToCursor(IConsole::IResult *pResult, void *pUserData)
@@ -368,6 +516,37 @@ int CControls::SnapInput(int *pData)
 			m_aInputData[g_Config.m_ClDummy].m_WantedWeapon = ((int)t) % NUM_WEAPONS;
 			m_aInputData[g_Config.m_ClDummy].m_TargetX = (int)(std::sin(t * 3) * 100.0f);
 			m_aInputData[g_Config.m_ClDummy].m_TargetY = (int)(std::cos(t * 3) * 100.0f);
+		}
+
+		if(m_MacroPlaying)
+		{
+			if(m_MacroPlaybackIndex < m_vMacroFrames.size())
+			{
+				m_aInputData[g_Config.m_ClDummy] = m_vMacroFrames[m_MacroPlaybackIndex++];
+			}
+			else if(m_MacroLoop)
+			{
+				m_MacroPlaybackIndex = 0;
+				m_aInputData[g_Config.m_ClDummy] = m_vMacroFrames[m_MacroPlaybackIndex++];
+			}
+			else
+			{
+				m_MacroPlaying = false;
+				m_MacroPlaybackIndex = 0;
+				GameClient()->Echo(Localize("TAS macro playback finished"));
+			}
+		}
+		else if(m_MacroRecording)
+		{
+			if(m_vMacroFrames.size() < MAX_MACRO_FRAMES)
+			{
+				m_vMacroFrames.push_back(m_aInputData[g_Config.m_ClDummy]);
+			}
+			else
+			{
+				m_MacroRecording = false;
+				GameClient()->Echo(Localize("TAS macro recording limit reached"));
+			}
 		}
 
 		// check if we need to send input
